@@ -433,7 +433,14 @@
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
                 </div>
-                <div class="efp-field full">
+                <div class="efp-field" id="team_lead_field" style="display:none;">
+                    <label for="team_lead_id"><i class="ti ti-users-group"></i>Team Lead</label>
+                    <select id="team_lead_id" class="form-select">
+                        <option value="">Select Team Lead</option>
+                    </select>
+                    <small class="efp-hint">Pick the team lead first, then the reporting manager under them.</small>
+                </div>
+                <div class="efp-field full" id="reporting_to_field">
                     <label for="reporting_to"><i class="ti ti-user-check"></i>Reporting Manager</label>
                     <select name="reporting_to" id="reporting_to" class="form-select">
                         <option value="">Select Reporting Manager</option>
@@ -445,6 +452,7 @@
                         @endforeach
                         @endif
                     </select>
+                    <small class="efp-hint" id="rm-hint"></small>
                     @error('reporting_to')
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
@@ -530,6 +538,107 @@
 <script>
 $(document).ready(function() {
 
+    // Designations picked in two steps (Team Lead, then manager) - keep in sync
+    // with EmployeeController::MANAGER_VIA_TEAM_LEAD.
+    const TEAM_LEAD_FLOW = ['FCA'];
+    const managersUrl = id => "{{ url('/admin/employees/reporting-managers') }}/" + id;
+    const emptyManager = '<option value="">Select Reporting Manager</option>';
+
+    function label(emp) {
+        return `${emp.c_employee_name}${emp.c_designation ? ' — ' + emp.c_designation : ''}`;
+    }
+
+    function isTeamLeadFlow() {
+        return TEAM_LEAD_FLOW.includes($('#n_designation_id option:selected').data('identifier'));
+    }
+
+    // Step 2 (FCA): managers under the chosen team lead
+    function loadUnderTeamLead(designation, leadId) {
+        $('#rm-hint').text('');
+
+        if (!leadId) {
+            $('#reporting_to').html('<option value="">Select team lead first</option>');
+            return;
+        }
+
+        $('#reporting_to').html('<option value="">Loading...</option>');
+
+        $.getJSON(managersUrl(designation), { team_lead: leadId }, function(data) {
+            let options = '';
+            const onlyLead = data.length && data.every(e => e.is_lead);
+
+            if (onlyLead) {
+                // No FCO under this team lead: the team lead is the manager
+                $.each(data, (i, emp) => options += `<option value="${emp.n_employee_id}" selected>${label(emp)}</option>`);
+                $('#rm-hint').text('No FCOs under this team lead — reporting directly to the team lead.');
+            } else {
+                options = emptyManager;
+                $.each(data, function(i, emp) {
+                    options += `<option value="${emp.n_employee_id}">${label(emp)}</option>`;
+                });
+                if (!data.length) options = '<option value="">No reporting managers found</option>';
+            }
+
+            $('#reporting_to').html(options);
+        }).fail(function(xhr) {
+            console.error('Managers failed', xhr.status, xhr.responseText);
+            $('#reporting_to').html('<option value="">Could not load managers (' + xhr.status + ')</option>');
+        });
+    }
+
+    // Load managers for the selected designation
+    function loadReportingManagers() {
+        const designation = $('#n_designation_id').val();
+        $('#rm-hint').text('');
+
+        if (!designation) {
+            $('#team_lead_field').hide();
+            $('#reporting_to_field').addClass('full');
+            $('#reporting_to').html(emptyManager);
+            return;
+        }
+
+        if (isTeamLeadFlow()) {
+            $('#team_lead_field').show();
+            $('#reporting_to_field').removeClass('full');
+            $('#reporting_to').html('<option value="">Select team lead first</option>');
+            $('#team_lead_id').html('<option value="">Loading team leads...</option>');
+
+            $.getJSON(managersUrl(designation), { list: 'team_leads' }, function(data) {
+                let options = '<option value="">Select Team Lead</option>';
+                $.each(data, function(i, emp) {
+                    options += `<option value="${emp.n_employee_id}">${label(emp)}</option>`;
+                });
+                $('#team_lead_id').html(options);
+            }).fail(function(xhr) {
+                console.error('Team leads failed', xhr.status, xhr.responseText);
+                $('#team_lead_id').html('<option value="">Could not load team leads</option>');
+            });
+            return;
+        }
+
+        // Everyone else: single manager list
+        $('#team_lead_field').hide();
+        $('#reporting_to_field').addClass('full');
+        $('#reporting_to').html('<option value="">Loading managers...</option>');
+
+        $.getJSON(managersUrl(designation), function(data) {
+            let options = emptyManager;
+            $.each(data, function(i, emp) {
+                options += `<option value="${emp.n_employee_id}">${label(emp)}</option>`;
+            });
+            if (!data.length) options = '<option value="">No reporting managers found</option>';
+            $('#reporting_to').html(options);
+        }).fail(function(xhr) {
+            console.error('Reporting managers failed', xhr.status, xhr.responseText);
+            $('#reporting_to').html('<option value="">Could not load managers (' + xhr.status + ')</option>');
+        });
+    }
+
+    $('#team_lead_id').on('change', function() {
+        loadUnderTeamLead($('#n_designation_id').val(), $(this).val());
+    });
+
     $('#n_designation_id').change(function() {
 
         let designation = $(this).val();
@@ -537,12 +646,9 @@ $(document).ready(function() {
         // Clear employee code when designation is removed
         if (!designation) {
             $('#c_employee_code').val('');
-            $('#reporting_to').html(
-                '<option value="">Select Reporting Manager</option>'
-            );
+            loadReportingManagers();
             return;
         }
-
 
         // Generate employee code
         $.ajax({
@@ -557,36 +663,9 @@ $(document).ready(function() {
             }
         });
 
-        // Reporting manager logic
-        // (FCO / Tele Caller load the regional team leads: Kerala, Tamil Nadu,
-        //  Karnataka, Andhra — see EmployeeController::getReportingManagers)
-        $('#reporting_to').html('<option value="">Loading managers...</option>');
-
-        $.ajax({
-            url: "{{ url('/admin/employees/reporting-managers') }}/" + designation,
-            type: 'GET',
-            dataType: 'json',
-            success: function(data) {
-                let options = '<option value="">Select Reporting Manager</option>';
-
-                $.each(data, function(index, emp) {
-                    options += `<option value="${emp.n_employee_id}">
-                        ${emp.c_employee_name}${emp.c_designation ? ' — ' + emp.c_designation : ''}
-                    </option>`;
-                });
-
-                $('#reporting_to').html(options);
-
-                if (!data.length) {
-                    $('#reporting_to').html('<option value="">No reporting managers found</option>');
-                }
-            },
-            error: function(xhr) {
-                console.error('Reporting managers failed', xhr.status, xhr.responseText);
-                $('#reporting_to').html('<option value="">Could not load managers (' + xhr.status + ')</option>');
-            }
-        });
-
+        // Reporting manager(s): FCA picks a team lead first, then the manager
+        // under them; everyone else gets one list (see getReportingManagers()).
+        loadReportingManagers();
     });
 
     // Designation list follows the selected department: only designations HR has

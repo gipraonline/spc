@@ -339,7 +339,7 @@
                     <label for="c_employee_address"><i class="ti ti-map-pin"></i>Address *</label>
                     <textarea id="c_employee_address" name="c_employee_address"
                         data-message="Please enter Employee Address" class="form-control "
-                        placeholder="Enter Address">{{ old('c_employee_address') }}</textarea>
+                        placeholder="Enter Address">{{ old('c_employee_address', $employee->c_employee_address) }}</textarea>
                     @error('c_employee_address')
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
@@ -354,7 +354,7 @@
                 <div class="efp-field">
                     <label for="date_of_birth"><i class="ti ti-cake"></i>Date of Birth</label>
                     <input type="date" id="date_of_birth" name="date_of_birth"
-                        value="{{ old('date_of_birth', optional($employee->date_of_birth)->format('Y-m-d')) }}"
+                        value="{{ old('date_of_birth', $employee->date_of_birth ? \Illuminate\Support\Carbon::parse($employee->date_of_birth)->format('Y-m-d') : '') }}"
                         class="form-control">
                     @error('date_of_birth')
                     <div class="text-danger efp-err">{{ $message }}</div>
@@ -397,12 +397,18 @@
                         <option value="">Select Department</option>
                         @foreach($hrDepartments as $dept)
                         <option value="{{ $dept->id }}"
-                            {{ old('department_id', $employee->department_id) == $dept->id ? 'selected' : '' }}>
+                            {{ old('department_id', $employee->department_id ?? ($suggestedDepartmentId ?? '')) == $dept->id ? 'selected' : '' }}>
                             {{ $dept->name }}
                         </option>
                         @endforeach
                     </select>
-                    <small class="efp-hint">Used by the HR module.</small>
+                    <small class="efp-hint">
+                        @if(empty($employee->department_id) && !empty($suggestedDepartmentId))
+                            Suggested from the designation — please check it and save.
+                        @else
+                            Used by the HR module.
+                        @endif
+                    </small>
                     @error('department_id')
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
@@ -410,7 +416,7 @@
                 <div class="efp-field">
                     <label for="date_of_joining"><i class="ti ti-calendar-plus"></i>Date of Joining</label>
                     <input type="date" id="date_of_joining" name="date_of_joining"
-                        value="{{ old('date_of_joining', optional($employee->date_of_joining)->format('Y-m-d')) }}"
+                        value="{{ old('date_of_joining', $employee->date_of_joining ? \Illuminate\Support\Carbon::parse($employee->date_of_joining)->format('Y-m-d') : '') }}"
                         class="form-control">
                     @error('date_of_joining')
                     <div class="text-danger efp-err">{{ $message }}</div>
@@ -432,7 +438,7 @@
                         $desigName = strtoupper(trim($designation->c_designation));
                         $storeRequired = in_array($desigName, ['CSA', 'C&A', 'SM']) ? 1 : 0;
                         @endphp
-                        <option value="{{ $designation->n_designation_id }}" data-store="{{ $storeRequired }}"
+                        <option value="{{ $designation->n_designation_id }}" data-identifier="{{ $designation->identifier }}" data-store="{{ $storeRequired }}"
                             {{ old('n_designation_id', $employee->n_designation_id) == $designation->n_designation_id ? 'selected' : '' }}>
                             {{ $designation->c_designation }}
                         </option>
@@ -443,7 +449,14 @@
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
                 </div>
-                <div class="efp-field">
+                <div class="efp-field" id="team_lead_field" style="display:none;">
+                    <label for="team_lead_id"><i class="ti ti-users-group"></i>Team Lead</label>
+                    <select id="team_lead_id" class="form-select">
+                        <option value="">Select Team Lead</option>
+                    </select>
+                    <small class="efp-hint">Pick the team lead first, then the reporting manager under them.</small>
+                </div>
+                <div class="efp-field" id="reporting_to_field">
                     <label for="reporting_to"><i class="ti ti-user-check"></i>Reporting Manager</label>
                     <select name="reporting_to" id="reporting_to" class="form-select">
                         <option value="">Select Reporting Manager</option>
@@ -458,6 +471,7 @@
                         @endif
                     </select>
 
+                    <small class="efp-hint" id="rm-hint"></small>
                     @error('reporting_to')
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
@@ -554,63 +568,119 @@
 <script>
 $(document).ready(function() {
 
-    function loadReportingManagers() {
+    // Designations picked in two steps (Team Lead, then manager) - keep in sync
+    // with EmployeeController::MANAGER_VIA_TEAM_LEAD.
+    const TEAM_LEAD_FLOW = ['FCA'];
+    const managersUrl = id => '/admin/employees/reporting-managers/' + id;
+    const currentManager = "{{ old('reporting_to', $employee->reporting_to ?? '') }}";
+    const currentTeamLead = "{{ $currentTeamLeadId ?? '' }}";
+    const emptyManager = '<option value="">Select Reporting Manager</option>';
 
-        let designation = $('#n_designation_id').val();
+    function label(emp) {
+        return `${emp.c_employee_name}${emp.c_designation ? ' — ' + emp.c_designation : ''}`;
+    }
 
-        console.log('Designation:', designation);
+    function isTeamLeadFlow() {
+        return TEAM_LEAD_FLOW.includes($('#n_designation_id option:selected').data('identifier'));
+    }
 
-        if (!designation) {
-            $('#reporting_to').html(
-                '<option value="">Select Reporting Manager</option>'
-            );
+    // Step 2 (FCA): managers under the chosen team lead
+    function loadUnderTeamLead(designation, leadId, selectedManager) {
+        $('#rm-hint').text('');
+
+        if (!leadId) {
+            $('#reporting_to').html('<option value="">Select team lead first</option>');
             return;
         }
 
-        $.ajax({
-            url: '/admin/employees/reporting-managers/' + designation,
-            type: 'GET',
+        $('#reporting_to').html('<option value="">Loading...</option>');
 
-            success: function(data) {
+        $.getJSON(managersUrl(designation), { team_lead: leadId }, function(data) {
+            let options = '';
+            const onlyLead = data.length && data.every(e => e.is_lead);
 
-                let options =
-                    '<option value="">Select Reporting Manager</option>';
-
-                $.each(data, function(index, emp) {
-
-                    // Keep existing reporting manager selected
-                    let selected = '';
-
-                    if (emp.n_employee_id == "{{ $employee->reporting_to ?? '' }}") {
-                        selected = 'selected';
-                    }
-
-                    options += `
-                        <option value="${emp.n_employee_id}" ${selected}>
-                            ${emp.c_employee_name}
-                        </option>
-                    `;
+            if (onlyLead) {
+                // No FCO under this team lead: the team lead is the manager
+                $.each(data, (i, emp) => options += `<option value="${emp.n_employee_id}" selected>${label(emp)}</option>`);
+                $('#rm-hint').text('No FCOs under this team lead — reporting directly to the team lead.');
+            } else {
+                options = emptyManager;
+                $.each(data, function(i, emp) {
+                    const sel = String(emp.n_employee_id) === String(selectedManager) ? 'selected' : '';
+                    options += `<option value="${emp.n_employee_id}" ${sel}>${label(emp)}</option>`;
                 });
-
-                $('#reporting_to').html(options);
-            },
-
-            error: function(xhr) {
-                console.log(xhr.responseText);
+                if (!data.length) options = '<option value="">No reporting managers found</option>';
             }
+
+            $('#reporting_to').html(options);
+        }).fail(function(xhr) {
+            console.error('Managers failed', xhr.status, xhr.responseText);
+            $('#reporting_to').html('<option value="">Could not load managers (' + xhr.status + ')</option>');
         });
     }
 
+    // Load managers for the selected designation
+    function loadReportingManagers(preLead, preManager) {
+        const designation = $('#n_designation_id').val();
+        $('#rm-hint').text('');
 
-    // When designation is changed manually
-    $('#n_designation_id').on('change', function() {
-        loadReportingManagers();
+        if (!designation) {
+            $('#team_lead_field').hide();
+            $('#reporting_to_field').addClass('full');
+            $('#reporting_to').html(emptyManager);
+            return;
+        }
+
+        if (isTeamLeadFlow()) {
+            $('#team_lead_field').show();
+            $('#reporting_to_field').removeClass('full');
+            $('#reporting_to').html('<option value="">Select team lead first</option>');
+            $('#team_lead_id').html('<option value="">Loading team leads...</option>');
+
+            $.getJSON(managersUrl(designation), { list: 'team_leads' }, function(data) {
+                let options = '<option value="">Select Team Lead</option>';
+                $.each(data, function(i, emp) {
+                    const sel = String(emp.n_employee_id) === String(preLead) ? 'selected' : '';
+                    options += `<option value="${emp.n_employee_id}" ${sel}>${label(emp)}</option>`;
+                });
+                $('#team_lead_id').html(options);
+
+                if (preLead) loadUnderTeamLead(designation, preLead, preManager);
+            }).fail(function(xhr) {
+                console.error('Team leads failed', xhr.status, xhr.responseText);
+                $('#team_lead_id').html('<option value="">Could not load team leads</option>');
+            });
+            return;
+        }
+
+        // Everyone else: single manager list
+        $('#team_lead_field').hide();
+        $('#reporting_to_field').addClass('full');
+
+        $.getJSON(managersUrl(designation), function(data) {
+            let options = emptyManager;
+            $.each(data, function(i, emp) {
+                const sel = String(emp.n_employee_id) === String(preManager) ? 'selected' : '';
+                options += `<option value="${emp.n_employee_id}" ${sel}>${label(emp)}</option>`;
+            });
+            if (!data.length) options = '<option value="">No reporting managers found</option>';
+            $('#reporting_to').html(options);
+        }).fail(function(xhr) {
+            console.log(xhr.responseText);
+        });
+    }
+
+    $('#team_lead_id').on('change', function() {
+        loadUnderTeamLead($('#n_designation_id').val(), $(this).val(), '');
     });
 
+    // Designation changed by hand: start fresh
+    $('#n_designation_id').on('change', function() {
+        loadReportingManagers('', '');
+    });
 
-    // IMPORTANT:
-    // Run automatically when edit page loads
-    loadReportingManagers();
+    // Edit page load: keep the saved team lead / reporting manager selected
+    loadReportingManagers(currentTeamLead, currentManager);
 
 });
 </script>

@@ -272,6 +272,18 @@
     background-color: #e5e7eb;
     color: #374151;
 }
+
+/* Payment status button (Office Administration) */
+.payment-status-btn {
+    cursor: pointer;
+    transition: transform .15s ease, box-shadow .15s ease;
+}
+
+.payment-status-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 3px 8px rgba(0, 0, 0, .12);
+}
+
 #sales-table {
     scroll-margin-top: 80px;
 }
@@ -393,13 +405,15 @@ html {
 }
 
 /* Submit: primary action (solid green) */
-.approval-form-actions #approvalSubmit {
+.approval-form-actions #approvalSubmit,
+.approval-form-actions #paymentStatusSubmit {
     background: #166534 !important;
     color: #ffffff !important;
     border: 1px solid #166534 !important;
 }
 
-.approval-form-actions #approvalSubmit:hover {
+.approval-form-actions #approvalSubmit:hover,
+.approval-form-actions #paymentStatusSubmit:hover {
     background: #0e3d26 !important;
     border-color: #0e3d26 !important;
 }
@@ -468,6 +482,7 @@ html {
     }
 
     .approval-form-actions #approvalSubmit,
+    .approval-form-actions #paymentStatusSubmit,
     .approval-form-actions .btn-cancel,
     .approval-form-actions .popup-action-btn[data-action="generate-invoice"] {
         grid-column: 1 / -1;
@@ -713,8 +728,8 @@ html {
                                 <option value="pending"
                                     {{ request('payment_status') == 'pending' ? 'selected' : '' }}>
                                     Pending</option>
-                                <option value="confirmed"
-                                    {{ request('payment_status') == 'confirmed' ? 'selected' : '' }}>
+                                <option value="paid"
+                                    {{ request('payment_status') == 'paid' ? 'selected' : '' }}>
                                     Paid</option>
 
                             </select>
@@ -909,14 +924,31 @@ html {
                             @endif
                         </td>
 
+                        {{-- Payment Status --}}
                         <td>
                             @php
-                            $status = strtolower($sale->payment_status ?? 'pending');
+                            $payStatus = strtolower($sale->payment_status ?? 'pending');
+                            $isPaid = $payStatus === 'paid';
                             @endphp
-                            @if($status == 'paid' )
-                            <span class="badge-status confirmed">Paid</span>
+
+                            @if(!empty($isOfficeAdmin) && $sale->c_mode_of_payment !== 'Paid to Franchise')
+                                {{-- Office Administration: click to update (same update as Payment Management) --}}
+                                <button type="button"
+                                    class="badge-status payment-status-btn {{ $isPaid ? 'confirmed' : 'pending' }}"
+                                    data-bs-toggle="modal"
+                                    data-bs-target="#paymentStatusModal"
+                                    data-url="{{ route('admin.payment-management.update-status', $sale) }}"
+                                    data-status="{{ $isPaid ? 'paid' : 'pending' }}"
+                                    data-order="{{ $sale->c_order_no }}"
+                                    data-amount="{{ number_format($sale->n_net_sales_amount ?? 0, 2) }}"
+                                    data-mode="{{ $sale->c_mode_of_payment }}">
+                                    <i class="ti ti-pencil"></i>
+                                    {{ $isPaid ? 'Paid' : 'Pending' }}
+                                </button>
+                            @elseif($isPaid)
+                                <span class="badge-status confirmed">Paid</span>
                             @else
-                            <span class="badge-status pending">Pending</span>
+                                <span class="badge-status pending">Pending</span>
                             @endif
                         </td>
 
@@ -1206,6 +1238,67 @@ html {
         </div>
     </div>
 
+@if(!empty($isOfficeAdmin))
+<!-- Payment Status Modal (Office Administration) -->
+<div class="modal fade" id="paymentStatusModal" tabindex="-1"
+    aria-labelledby="paymentStatusModalLabel" aria-hidden="true">
+
+    <div class="modal-dialog modal-dialog-centered approval-modal-dialog">
+        <div class="modal-content approval-modal-content">
+
+            {{-- Same update as Payment Management: PATCH payment_status --}}
+            <form method="POST" id="paymentStatusForm" action="">
+                @csrf
+                @method('PATCH')
+
+                <div class="modal-header approval-modal-header">
+                    <h5 class="modal-title text-white" id="paymentStatusModalLabel">
+                        Update Payment Status
+                    </h5>
+
+                    <button type="button" class="btn-close btn-close-white"
+                        data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+
+                <div class="modal-body approval-modal-body">
+
+                    <div class="mb-3 small text-muted">
+                        Order <strong id="paymentStatusOrder" class="text-dark"></strong>
+                        &middot; <span id="paymentStatusMode"></span>
+                        &middot; ₹<span id="paymentStatusAmount"></span>
+                    </div>
+
+                    <div class="mb-1">
+                        <label for="paymentStatusSelect" class="form-label">
+                            Payment Status <span class="text-danger">*</span>
+                        </label>
+
+                        <select class="form-select" name="payment_status" id="paymentStatusSelect" required>
+                            <option value="pending">Pending</option>
+                            <option value="paid">Paid</option>
+                        </select>
+                    </div>
+
+                </div>
+
+                <div class="modal-footer approval-modal-footer">
+                    <div class="approval-form-actions">
+                        <button type="submit" class="btn buttonSpc" id="paymentStatusSubmit">
+                            <i class="ti ti-check"></i> Update
+                        </button>
+
+                        <button type="button" class="btn btn-cancel" data-bs-dismiss="modal">
+                            Cancel
+                        </button>
+                    </div>
+                </div>
+
+            </form>
+        </div>
+    </div>
+</div>
+@endif
+
 
 @endsection
 
@@ -1222,6 +1315,32 @@ html {
 
         $('#paymentImageModal').on('hidden.bs.modal', function () {
             $('#paymentImageFull').attr('src', '');
+        });
+
+        // Payment status popup (Office Administration)
+        $('#paymentStatusModal').on('show.bs.modal', function (event) {
+            const button = event.relatedTarget;
+
+            if (!button) {
+                return;
+            }
+
+            const current = (button.dataset.status || 'pending').toLowerCase();
+
+            $('#paymentStatusForm').attr('action', button.dataset.url || '');
+            $('#paymentStatusOrder').text(button.dataset.order || '');
+            $('#paymentStatusMode').text(button.dataset.mode || '');
+            $('#paymentStatusAmount').text(button.dataset.amount || '');
+
+            // A pending order is usually being marked as paid
+            $('#paymentStatusSelect').val(current === 'pending' ? 'paid' : current);
+        });
+
+        // Prevent double submit
+        $('#paymentStatusForm').on('submit', function () {
+            const btn = document.getElementById('paymentStatusSubmit');
+            btn.disabled = true;
+            btn.textContent = 'Updating...';
         });
 
         $(document).on('click', '.sales-update-btn', function () {

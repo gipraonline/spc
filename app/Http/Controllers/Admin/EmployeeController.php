@@ -50,15 +50,24 @@ class EmployeeController extends Controller
     private const HR_ROLE_IDENTIFIERS = ['HRM', 'HR_TEAM'];
 
     /**
- * Designations that report to a GROUP of designations. A single
- * parent_designation_id can't express "any regional team lead", so
- * FCO / Tele Caller managers are looked up by these identifiers.
- */
+     * Designations that report to a GROUP of designations. A single
+     * parent_designation_id can't express "any regional team lead", so
+     * FCO / Tele Caller managers are looked up by these identifiers.
+     */
     private const REGIONAL_TL_IDENTIFIERS = ['KTL', 'TNTL', 'KT', 'ATL', 'TL'];
 
     private const MANAGER_GROUPS = [
-    'FCO' => self::REGIONAL_TL_IDENTIFIERS,
-    'TC'  => self::REGIONAL_TL_IDENTIFIERS,   // delete this line if Tele Callers should not report to TLs
+        'FCO' => self::REGIONAL_TL_IDENTIFIERS,
+        'TC'  => self::REGIONAL_TL_IDENTIFIERS,   // delete this line if Tele Callers should not report to TLs
+    ];
+
+    /**
+     * Designations picked in two steps: Team Lead first, then the manager
+     * under that Team Lead. An FCA reports to an FCO under the chosen Team
+     * Lead; if that Team Lead has no FCOs, the Team Lead is the manager.
+     */
+    private const MANAGER_VIA_TEAM_LEAD = [
+        'FCA' => self::REGIONAL_TL_IDENTIFIERS,
     ];
 
     /**
@@ -329,11 +338,11 @@ class EmployeeController extends Controller
                 ->where('identifier', 'FCA')
                 ->get();
 
-        }  elseif (
-    $user->hasAnyRole(['HR Manager', 'HR Team', 'HR Department'])
-    || $user->roles->contains(fn ($r) => in_array($r->identifier, ['HRM', 'HR_TEAM'], true))
-    || $user->roles->contains(fn ($r) => $r->hr_access === 'hr_admin')
-) {
+        } elseif (
+            $user->hasAnyRole(['HR Manager', 'HR Team', 'HR Department'])
+            || $user->roles->contains(fn ($r) => in_array($r->identifier, ['HRM', 'HR_TEAM'], true))
+            || $user->roles->contains(fn ($r) => $r->hr_access === 'hr_admin')
+        ) {
 
             /*
              * HR hiring from Recruitment: can pick any designation while
@@ -580,7 +589,30 @@ class EmployeeController extends Controller
             ->where('status', 'Active')
             ->first();
 
-        return view('admin.employees.edit', compact('employees', 'employee', 'designations', 'kyc')
+        // Team Lead of this person (for FCAs): their manager if that is a Team Lead,
+        // otherwise their manager's own Team Lead (manager is an FCO).
+        $manager = $employee->reportingManager;
+        $currentTeamLeadId = null;
+        if ($manager) {
+            $currentTeamLeadId = in_array($manager->designation?->identifier, self::REGIONAL_TL_IDENTIFIERS, true)
+                ? $manager->n_employee_id
+                : $manager->reporting_to;
+        }
+
+        // No department saved yet: suggest the one HR has set up for this
+        // person's designation (matched by name, ignoring case / punctuation).
+        $suggestedDepartmentId = null;
+        if (! $employee->department_id) {
+            $norm = fn ($v) => preg_replace('/[^a-z0-9]+/', '', mb_strtolower((string) $v));
+            $key = $norm($employee->designation?->c_designation);
+
+            if ($key !== '') {
+                $suggestedDepartmentId = \App\Models\Hr\Designation::whereNotNull('department_id')->get()
+                    ->first(fn ($d) => $norm($d->title) === $key)?->department_id;
+            }
+        }
+
+        return view('admin.employees.edit', compact('employees', 'employee', 'designations', 'kyc', 'currentTeamLeadId', 'suggestedDepartmentId')
             + ['hrDepartments' => HrDepartment::orderBy('name')->get()]);
     }
 
@@ -871,68 +903,112 @@ class EmployeeController extends Controller
         }
     }
 
-    // public function getReportingManagers($designationId)
-    // {
-    //     $designation = DesignationMaster::findOrFail($designationId);
+    /**
+     * Reporting managers for a designation.
+     *
+     * Normal designations: the MANAGER_GROUPS designations, else the exact
+     * parent designation in the org chart.
+     *
+     * Designations in MANAGER_VIA_TEAM_LEAD (FCA) are picked in two steps:
+     *   ?list=team_leads   -> the Team Leads to choose from
+     *   ?team_lead={id}    -> the FCOs under that Team Lead, or the Team
+     *                         Lead themself (is_lead = true) if there are none
+     */
+    public function getReportingManagers(Request $request, $designationId)
+    {
+        $designation = DesignationMaster::findOrFail($designationId);
 
-    //     /*
-    //      * Reporting managers are now the employees holding the exact
-    //      * parent designation in this designation's own branch of the org
-    //      * chart (parent_designation_id), not just "anyone one hierarchy
-    //      * level up" — which used to pull in people from unrelated
-    //      * branches (e.g. Finance or Marketing) at the same level.
-    //      */
-    //     if (! $designation->parent_designation_id) {
-    //         return response()->json([]);
-    //     }
+        // Normal manager designation(s)
+        if (isset(self::MANAGER_GROUPS[$designation->identifier])) {
+            $parentIds = DesignationMaster::whereIn('identifier', self::MANAGER_GROUPS[$designation->identifier])
+                ->where('c_status', 'Y')
+                ->pluck('n_designation_id');
+        } elseif ($designation->parent_designation_id) {
+            $parentIds = collect([$designation->parent_designation_id]);
+        } else {
+            $parentIds = collect();
+        }
 
-    //     $reportingEmployees = EmployeeMaster::join(
-    //         'designation_masters',
-    //         'employee_masters.n_designation_id',
-    //         '=',
-    //         'designation_masters.n_designation_id'
-    //     )
-    //         ->where('designation_masters.n_designation_id', $designation->parent_designation_id)
-    //         ->where('employee_masters.c_status', 'Y')
-    //         ->select()
-    //         ->get();
+        if (isset(self::MANAGER_VIA_TEAM_LEAD[$designation->identifier])) {
+            $leadDesignationIds = DesignationMaster::whereIn('identifier', self::MANAGER_VIA_TEAM_LEAD[$designation->identifier])
+                ->where('c_status', 'Y')
+                ->pluck('n_designation_id');
 
-    //     return response()->json($reportingEmployees);
-    // }
-    public function getReportingManagers($designationId)
-{
-    $designation = DesignationMaster::findOrFail($designationId);
+            // Step 1: the Team Leads
+            if ($request->query('list') === 'team_leads') {
+                return response()->json($this->managersFor($leadDesignationIds)->values());
+            }
 
-    // Designations that report to a group of designations (e.g. FCO -> any regional TL)
-    if (isset(self::MANAGER_GROUPS[$designation->identifier])) {
-        $parentIds = DesignationMaster::whereIn('identifier', self::MANAGER_GROUPS[$designation->identifier])
-            ->where('c_status', 'Y')
-            ->pluck('n_designation_id');
-    } elseif ($designation->parent_designation_id) {
-        // Everyone else: the exact parent designation in the org chart
-        $parentIds = collect([$designation->parent_designation_id]);
-    } else {
-        return response()->json([]);
+            // Step 2: managers under the chosen Team Lead
+            if ($request->filled('team_lead')) {
+                $leadId = (int) $request->query('team_lead');
+
+                $fcos = $this->managersFor($parentIds, $leadId);
+
+                if ($fcos->isNotEmpty()) {
+                    return response()->json($fcos->values());
+                }
+
+                // No FCO under this Team Lead -> the Team Lead is the manager
+                $lead = $this->managersFor($leadDesignationIds)
+                    ->where('n_employee_id', $leadId)
+                    ->values();
+
+                return response()->json($lead);
+            }
+
+            return response()->json([]);
+        }
+
+        return response()->json($this->managersFor($parentIds)->values());
     }
 
-    $reportingEmployees = EmployeeMaster::join(
-            'designation_masters',
-            'employee_masters.n_designation_id',
-            '=',
-            'designation_masters.n_designation_id'
-        )
-        ->whereIn('designation_masters.n_designation_id', $parentIds)
-        ->where('employee_masters.c_status', 'Y')
-        ->whereNull('employee_masters.deleted_at')
-        ->orderBy('designation_masters.c_designation')
-        ->orderBy('employee_masters.c_employee_name')
-        ->select(
-            'employee_masters.n_employee_id',
-            'employee_masters.c_employee_name',
-            'designation_masters.c_designation'
-        )
-        ->get();
+    /**
+     * Active, non-deleted employees holding any of the given designations,
+     * optionally only those reporting to one person ($reportingTo).
+     */
+    private function managersFor($designationIds, $reportingTo = null)
+    {
+        if ($designationIds->isEmpty()) {
+            return collect();
+        }
 
-    return response()->json($reportingEmployees);
-}
+        return EmployeeMaster::join(
+                'designation_masters',
+                'employee_masters.n_designation_id',
+                '=',
+                'designation_masters.n_designation_id'
+            )
+            ->leftJoin('employee_masters as lead', 'lead.n_employee_id', '=', 'employee_masters.reporting_to')
+            ->whereIn('designation_masters.n_designation_id', $designationIds)
+            ->where('employee_masters.c_status', 'Y')
+            ->whereNull('employee_masters.deleted_at')
+            ->when($reportingTo, fn ($q) => $q->where('employee_masters.reporting_to', $reportingTo))
+            ->orderBy('designation_masters.c_designation')
+            ->orderBy('employee_masters.c_employee_name')
+            ->select(
+                'employee_masters.n_employee_id',
+                'employee_masters.c_employee_name',
+                'designation_masters.c_designation',
+                'designation_masters.identifier',
+                'lead.c_employee_name as lead_name'
+            )
+            ->get()
+            ->map(function ($m) use ($reportingTo) {
+                $isLead = in_array($m->identifier, self::REGIONAL_TL_IDENTIFIERS, true);
+
+                // Outside the Team Lead step, show which Team Lead an FCO / TC sits under
+                $label = $m->c_designation;
+                if (! $reportingTo && ! $isLead && $m->lead_name) {
+                    $label .= ' (TL: '.$m->lead_name.')';
+                }
+
+                return [
+                    'n_employee_id' => $m->n_employee_id,
+                    'c_employee_name' => $m->c_employee_name,
+                    'c_designation' => $label,
+                    'is_lead' => $isLead,
+                ];
+            });
+    }
 }

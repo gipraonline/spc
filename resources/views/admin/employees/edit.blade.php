@@ -301,7 +301,7 @@
         <form method="POST" id="frm_create" action="{{ route('admin.employees.update', $employee) }}" class="efp-body">
             @csrf @method('PUT')
 
-            <div class="efp-note"><i class="ti ti-pencil"></i>Employee code and work email are locked. Reporting managers load from the selected designation.</div>
+            <div class="efp-note"><i class="ti ti-pencil"></i>Work email is locked. Employee code is re-issued automatically if you change the designation. Reporting managers load from the selected designation.</div>
 
             @if ($errors->any())
                 <div class="efp-alert">
@@ -321,6 +321,7 @@
                     <input type="text" id="c_employee_code" name="c_employee_code"
                         value="{{ old('c_employee_code', $employee->c_employee_code) }}"
                         data-message="Please add Employee Code" class="form-control mandatory" disabled>
+                    <small class="efp-hint" id="code-hint"></small>
                     @error('c_employee_code')
                     <div class="text-danger efp-err">{{ $message }}</div>
                     @enderror
@@ -576,6 +577,31 @@ $(document).ready(function() {
     const currentTeamLead = "{{ $currentTeamLeadId ?? '' }}";
     const emptyManager = '<option value="">Select Reporting Manager</option>';
 
+    // Employee code preview. The server assigns the real code on save; this
+    // is only a preview. If the URL below does not match your generate-code
+    // route, the preview is skipped and saving still works.
+    const originalDesignation = "{{ $employee->n_designation_id }}";
+    const originalCode = @json($employee->c_employee_code);
+    const codeUrl = id => '/admin/employees/generate-code/' + id; // <- match your create page's route
+
+    function previewCode() {
+        const id = $('#n_designation_id').val();
+
+        if (!id || String(id) === String(originalDesignation)) {
+            $('#c_employee_code').val(originalCode);
+            $('#code-hint').text('');
+            return;
+        }
+
+        $.getJSON(codeUrl(id), function(res) {
+            $('#c_employee_code').val(res.employee_code);
+            $('#code-hint').text('New code is assigned when you save (login username changes too).');
+        }).fail(function() {
+            $('#c_employee_code').val(originalCode);
+            $('#code-hint').text('A new code will be assigned automatically when you save.');
+        });
+    }
+
     function label(emp) {
         return `${emp.c_employee_name}${emp.c_designation ? ' — ' + emp.c_designation : ''}`;
     }
@@ -674,8 +700,9 @@ $(document).ready(function() {
         loadUnderTeamLead($('#n_designation_id').val(), $(this).val(), '');
     });
 
-    // Designation changed by hand: start fresh
+    // Designation changed by hand: preview the new code and start fresh on managers
     $('#n_designation_id').on('change', function() {
+        previewCode();
         loadReportingManagers('', '');
     });
 

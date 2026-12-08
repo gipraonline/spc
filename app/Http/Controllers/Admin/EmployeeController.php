@@ -71,6 +71,29 @@ class EmployeeController extends Controller
     ];
 
     /**
+     * Designations whose login role has a DIFFERENT identifier. Every other
+     * designation uses the role with the same identifier (FCO -> FCO, FCA -> FCA...).
+     * Regional team leads (Kerala TL, Tamil Nadu TL, ...) all use the "Team Lead" role (TL).
+     * Add a line here for any other designation that has no role of its own.
+     */
+    private const ROLE_IDENTIFIER_FOR_DESIGNATION = [
+        'KTL'  => 'TL',
+        'TNTL' => 'TL',
+        'KT'   => 'TL',
+        'ATL'  => 'TL',
+        'AT'   => 'TL',
+    ];
+
+    /** The login role that goes with a designation (null if none exists). */
+    private function roleForDesignation(DesignationMaster $designation): ?\App\Models\Role
+    {
+        $identifier = self::ROLE_IDENTIFIER_FOR_DESIGNATION[$designation->identifier]
+            ?? $designation->identifier;
+
+        return \App\Models\Role::where('identifier', $identifier)->first();
+    }
+
+    /**
      * How much of the employee list the signed-in user may see.
      *
      * @return array{0: 'all'|'direct', 1: ?int} mode, and (for 'direct')
@@ -248,42 +271,33 @@ class EmployeeController extends Controller
         );
     }
 
+    /**
+     * Next free employee code for a designation, e.g. FCA001 -> FCA002.
+     *
+     * Uses the highest existing number for the prefix (not just the latest
+     * row) and includes soft-deleted employees, because their codes still
+     * hold the unique index. The regex is anchored so a prefix like "TL"
+     * does not pick up codes such as "TLX001".
+     */
+    private function nextEmployeeCode(DesignationMaster $designation): string
+    {
+        $prefix = strtoupper(trim($designation->identifier));
+
+        $max = EmployeeMaster::withTrashed()
+            ->where('c_employee_code', 'LIKE', $prefix.'%')
+            ->pluck('c_employee_code')
+            ->map(fn ($code) => preg_match('/^'.preg_quote($prefix, '/').'(\d+)$/i', $code, $m) ? (int) $m[1] : 0)
+            ->max() ?? 0;
+
+        return $prefix.str_pad($max + 1, 3, '0', STR_PAD_LEFT);
+    }
+
     public function generateEmployeeCode($designationId)
     {
         $designation = DesignationMaster::findOrFail($designationId);
 
-        $prefix = strtoupper(trim($designation->identifier));
-
-        // Find the latest employee code with this designation identifier
-        $lastEmployee = EmployeeMaster::where(
-            'c_employee_code',
-            'LIKE',
-            $prefix.'%'
-        )
-            ->orderByDesc('n_employee_id')
-            ->first();
-
-        if ($lastEmployee) {
-
-            preg_match('/(\d+)$/', $lastEmployee->c_employee_code, $matches);
-
-            $nextNumber = isset($matches[1])
-                ? ((int) $matches[1]) + 1
-                : 1;
-
-        } else {
-            $nextNumber = 1;
-        }
-
-        $employeeCode = $prefix.str_pad(
-            $nextNumber,
-            3,
-            '0',
-            STR_PAD_LEFT
-        );
-
         return response()->json([
-            'employee_code' => $employeeCode,
+            'employee_code' => $this->nextEmployeeCode($designation),
         ]);
     }
 
@@ -691,6 +705,21 @@ class EmployeeController extends Controller
                 $newType = EmployeeMaster::TYPE_EMPLOYEE;
             }
 
+            // Designation changed -> the code prefix changes too, so issue a
+            // new code. c_username mirrors the code (see store()), so it
+            // changes with it.
+            $codeData = [];
+            $newDesignation = null;
+            if ((int) $employee->n_designation_id !== (int) $request->n_designation_id) {
+                $newDesignation = DesignationMaster::findOrFail($request->n_designation_id);
+                $newCode = $this->nextEmployeeCode($newDesignation);
+
+                $codeData = [
+                    'c_employee_code' => $newCode,
+                    'c_username' => $newCode,
+                ];
+            }
+
             // Update employee
             $employee->update([
                 'engagement_type' => $newType,
@@ -713,13 +742,33 @@ class EmployeeController extends Controller
                 'bank_ifsc' => $validated['ifsc_code'] ?? null,
                 // HR access tier is derived automatically by
                 // EmployeeHrSyncService — see the note in store().
-            ]);
+            ] + $codeData);
 
             // Update password only if entered
             if ($request->filled('password')) {
                 $employee->update([
                     'c_password' => Hash::make($request->password),
                 ]);
+            }
+
+            // Designation changed -> move their SPC login to the matching role
+            // (role identifier = designation identifier, same as promote()).
+            // If no matching role exists, the old role is left untouched and
+            // a warning is shown after saving.
+            $roleWarning = null;
+            if ($newDesignation) {
+                $admin = \App\Models\Admin::where('n_employee_id', $employee->n_employee_id)->first();
+
+                if ($admin) {
+                    $role = $this->roleForDesignation($newDesignation);
+
+                    if ($role) {
+                        $admin->syncRoles([$role->name]);
+                    } else {
+                        $roleWarning = ' No login role is set up for "'.$newDesignation->c_designation
+                            .'", so their old role was kept — please assign the role manually.';
+                    }
+                }
             }
 
             // Update or create bank details
@@ -751,6 +800,8 @@ class EmployeeController extends Controller
             return redirect()
                 ->route('admin.employees.index')
                 ->with('success', 'Employee updated successfully.'
+                    .($codeData ? ' New employee code: '.$codeData['c_employee_code'].' (login username changed too).' : '')
+                    .($roleWarning ?? '')
                     .($previousStatus === 'Y' && $request->c_status === 'N'
                         ? ' Their history was saved — open History to add the resignation / termination details.'
                         : ''));
